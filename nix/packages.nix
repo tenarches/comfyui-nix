@@ -390,6 +390,11 @@ let
     ++ lib.optionals (!pkgs.stdenv.isDarwin) [
       pkgs.xdg-utils # Provides xdg-open for --open flag on Linux
     ]
+    ++ lib.optionals useRocm [
+      # rocminfo suppresses a ComfyUI startup warning about missing AMD GPU info.
+      # The Docker images already ship it; `nix run .#rocm` on a bare host did not.
+      pkgs.rocmPackages.rocminfo
+    ]
     ++ lib.optionals pkgs.stdenv.isLinux [
       # Triton builds a small C shim (cuda_utils) on first use and shells out to
       # a compiler to do it; torch.utils.cpp_extension.load() drives ninja. Under
@@ -754,6 +759,47 @@ let
         if [[ "''${COMFY_ENABLE_XPU_FP64_EMULATION:-0}" == "1" ]]; then
           export OverrideDefaultFP64Settings=1
           export IGC_EnableDPEmulation=1
+        fi
+      ''}
+
+      ${lib.optionalString useRocm ''
+        # =====================================================================
+        # AMD ROCm runtime setup
+        # =====================================================================
+        # We deliberately do NOT set HSA_OVERRIDE_GFX_VERSION. gfx1200/gfx1201
+        # (RDNA4) have been in PYTORCH_ROCM_ARCH since torch 2.7, so the pinned
+        # rocm7.1 wheel already carries natively compiled kernels for this class
+        # of card. Forcing an override is the most commonly copy-pasted "AMD fix"
+        # on the internet and here it would silently mis-target kernels at a
+        # different architecture instead of fixing anything.
+
+        # MIOpen writes its kernel/perf database next to $HOME by default, and
+        # the ROCm Triton backend caches into $HOME/.triton. Redirect both into
+        # the data directory so runs stay self-contained and user-controlled.
+        export MIOPEN_USER_DB_PATH="$BASE_DIR/.cache/miopen"
+        export MIOPEN_CUSTOM_CACHE_DIR="$BASE_DIR/.cache/miopen"
+        mkdir -p "$MIOPEN_USER_DB_PATH"
+
+        export TRITON_CACHE_DIR="$BASE_DIR/.cache/triton"
+        mkdir -p "$TRITON_CACHE_DIR"
+
+        # Opt-in TunableOp. Upstream ComfyUI's README recommends it for AMD, but
+        # it benchmarks every GEMM shape on first encounter, which makes the
+        # first run (and any new resolution/model) very slow. Off by default;
+        # export COMFY_ENABLE_ROCM_TUNABLEOP=1 to trade a slow warmup for
+        # faster steady-state matmuls. Results persist in the data directory.
+        if [[ "''${COMFY_ENABLE_ROCM_TUNABLEOP:-0}" == "1" ]]; then
+          export PYTORCH_TUNABLEOP_ENABLED=1
+          mkdir -p "$BASE_DIR/.cache/tunableop"
+          export PYTORCH_TUNABLEOP_FILENAME="$BASE_DIR/.cache/tunableop/tunableop_results.csv"
+        fi
+
+        # Multi-GPU device masking at the KFD level. ComfyUI's main.py sets
+        # HIP_VISIBLE_DEVICES from its --cuda-device flag but never sets
+        # ROCR_VISIBLE_DEVICES, so masking devices before the HSA runtime
+        # enumerates them is impossible without this escape hatch.
+        if [[ -n "''${COMFY_ROCM_VISIBLE_DEVICES:-}" ]]; then
+          export ROCR_VISIBLE_DEVICES="''${COMFY_ROCM_VISIBLE_DEVICES}"
         fi
       ''}
 
