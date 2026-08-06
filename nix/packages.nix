@@ -285,7 +285,12 @@ let
         ++ lib.optionals (ps ? "comfy-cli" && available ps."comfy-cli") [ ps."comfy-cli" ]
         # Linux-only packages (CUDA dependencies)
         ++ lib.optionals (pkgs.stdenv.isLinux && ps ? bitsandbytes) [ ps.bitsandbytes ]
-        ++ lib.optionals (pkgs.stdenv.isLinux && ps ? xformers) [ ps.xformers ]
+        # xformers is excluded on ROCm: nixpkgs builds it without CUDA/HIP kernels, so
+        # xformers::efficient_attention_forward_ck is never registered and every
+        # memory_efficient_attention call raises NotImplementedError. ComfyUI still picks it
+        # (xformers_enabled() outranks pytorch_attention_enabled() in comfy/ldm/modules/attention.py),
+        # so leaving it installed breaks generation. Without it ComfyUI selects PyTorch/aotriton SDPA.
+        ++ lib.optionals (pkgs.stdenv.isLinux && !useRocm && ps ? xformers) [ ps.xformers ]
         ++ lib.optionals (pkgs.stdenv.isLinux && ps ? triton && available ps.triton) [ ps.triton ]
         # Face analysis packages - work on all platforms (insightface override removes mxnet)
         ++ lib.optionals (ps ? insightface) [ ps.insightface ]
@@ -870,7 +875,7 @@ let
         python.pkgs.safetensors
         python.pkgs.accelerate
       ]
-      ++ lib.optionals (python.pkgs ? xformers) [ python.pkgs.xformers ]
+      ++ lib.optionals (!useRocm && python.pkgs ? xformers) [ python.pkgs.xformers ]
       ++ lib.optionals (python.pkgs ? bitsandbytes) [ python.pkgs.bitsandbytes ]
       ++ lib.optionals (python.pkgs ? triton) [ python.pkgs.triton ];
     };
