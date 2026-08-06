@@ -40,7 +40,19 @@ let
   ]
   ++ lib.optional cfg.enableManager "--enable-manager"
   ++ cfg.extraArgs;
-  env = cfg.environment;
+  # ROCm-specific environment variables, only emitted when gpuSupport = "rocm".
+  # Explicit user-supplied `environment` entries always win.
+  rocmEnv = lib.optionalAttrs useRocm (
+    lib.optionalAttrs (cfg.rocm.visibleDevices != [ ]) {
+      ROCR_VISIBLE_DEVICES = lib.concatMapStringsSep "," toString cfg.rocm.visibleDevices;
+    }
+    // lib.optionalAttrs cfg.rocm.enableMiopen { COMFYUI_ENABLE_MIOPEN = "1"; }
+    // lib.optionalAttrs cfg.rocm.enableTunableOp {
+      PYTORCH_TUNABLEOP_ENABLED = "1";
+      PYTORCH_TUNABLEOP_FILENAME = "${cfg.dataDir}/.cache/tunableop/tunableop_results.csv";
+    }
+  );
+  env = rocmEnv // cfg.environment;
   escapedArgs = lib.concatStringsSep " " (map lib.escapeShellArg args);
   execStart = "${effectivePackage}/bin/comfy-ui ${escapedArgs}";
 
@@ -50,6 +62,11 @@ let
   isSystemGroup = cfg.group == "comfyui";
 
   dataDirRule = "d ${cfg.dataDir} 0750 ${cfg.user} ${cfg.group} - -";
+  # TunableOp writes its results CSV eagerly, so the parent directory must exist
+  tunableOpDirRules = lib.optionals (useRocm && cfg.rocm.enableTunableOp) [
+    "d ${cfg.dataDir}/.cache 0750 ${cfg.user} ${cfg.group} - -"
+    "d ${cfg.dataDir}/.cache/tunableop 0750 ${cfg.user} ${cfg.group} - -"
+  ];
   isDefaultDataDir = cfg.dataDir == "/var/lib/comfyui";
   # Auto-detect if dataDir is under /home/ to disable ProtectHome
   dataDirInHome = lib.hasPrefix "/home/" cfg.dataDir;
@@ -115,8 +132,13 @@ in
         with AMD graphics cards as it provides significant performance improvements.
 
         When selected, uses pre-built PyTorch ROCm wheels based on 7.1. Using
-        this configuration, `gfx1100` has been tested as working, but others
-        may also work. Requires AMD drivers to be installed on the system.
+        this configuration, `gfx1100` (RDNA3, Navi 31 — RX 7900 XTX) and
+        `gfx1201` (RDNA4, Navi 48 — Radeon AI PRO R9700 / RX 9070) are
+        supported and verified as working, but others may also work. Requires
+        AMD drivers to be installed on the system.
+
+        See `services.comfyui.rocm` for ROCm-specific tuning options
+        (device selection, MIOpen, TunableOp).
 
         ---
 
@@ -168,6 +190,70 @@ in
       '';
     };
 
+    rocm = {
+      visibleDevices = lib.mkOption {
+        type = lib.types.listOf lib.types.int;
+        default = [ ];
+        example = [
+          0
+          1
+        ];
+        description = ''
+          Which AMD GPUs the service may use, selected at the KFD level by
+          setting `ROCR_VISIBLE_DEVICES` to the comma-joined device indices
+          (for example `[ 0 1 ]` becomes `"0,1"`). When empty, the variable is
+          not set and all GPUs visible to the service remain available.
+
+          ComfyUI's own `--cuda-device` flag only sets `HIP_VISIBLE_DEVICES`
+          and never `ROCR_VISIBLE_DEVICES`, so it cannot hide a card from the
+          kernel driver. This option exists to cover that gap on multi-GPU
+          hosts.
+
+          Only takes effect when `gpuSupport = "rocm"`.
+        '';
+      };
+
+      enableMiopen = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Keep MIOpen (the cuDNN backend) enabled on AMD.
+
+          Upstream ComfyUI (`comfy/model_management.py`) sets
+          `torch.backends.cudnn.enabled = False` by default on AMD
+          architectures newer than RDNA2 — which includes `gfx1201` — because
+          disabling it "seems to improve things a lot on AMD". Setting this
+          option to true keeps MIOpen/cuDNN enabled instead, by exporting
+          `COMFYUI_ENABLE_MIOPEN=1`.
+
+          The default of `false` deliberately matches upstream's default. This
+          is an escape hatch for benchmarking or for workloads that regress
+          without MIOpen, not a recommendation.
+
+          Only takes effect when `gpuSupport = "rocm"`.
+        '';
+      };
+
+      enableTunableOp = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Enable PyTorch TunableOp, which benchmarks GEMM implementations at
+          runtime and caches the fastest choice. Exports
+          `PYTORCH_TUNABLEOP_ENABLED=1` and points
+          `PYTORCH_TUNABLEOP_FILENAME` at
+          `<dataDir>/.cache/tunableop/tunableop_results.csv` so results persist
+          across restarts.
+
+          Upstream ComfyUI's README recommends TunableOp for AMD as a possible
+          speedup, at the cost of a very slow first run while every operator
+          shape is tuned. Hence opt-in.
+
+          Only takes effect when `gpuSupport = "rocm"`.
+        '';
+      };
+    };
+
     enableManager = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -192,7 +278,7 @@ in
       description = ''
         ComfyUI package to run. Automatically set based on `gpuSupport`:
         - `gpuSupport = "cuda"`: CUDA package (supports all GPU architectures)
-        - `gpuSupport = "rocm"`: ROCm package (`gfx1100` tested)
+        - `gpuSupport = "rocm"`: ROCm package (`gfx1100` and `gfx1201` verified)
         - `gpuSupport = "xpu"`: Intel XPU package (oneAPI / SYCL; Arc + Core Ultra iGPU)
         - Otherwise: CPU-only build
 
@@ -362,7 +448,7 @@ in
       ${cfg.group} = { };
     };
 
-    systemd.tmpfiles.rules = [ dataDirRule ];
+    systemd.tmpfiles.rules = [ dataDirRule ] ++ tunableOpDirRules;
 
     systemd.services.comfyui = {
       description = serviceDescription;
