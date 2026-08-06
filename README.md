@@ -32,7 +32,7 @@ For ROCm (Linux/AMD):
 nix run github:utensils/comfyui-nix#rocm
 ```
 
-ROCm builds use pre-built PyTorch wheels from pytorch.org, so builds are fast (~2GB download); so far, GPU support has only been validated on `gfx1100`.
+ROCm builds use pre-built PyTorch wheels from pytorch.org, so builds are fast (~2GB download); GPU support has been validated on `gfx1100` (RDNA3) and `gfx1201` (RDNA4).
 
 For Intel XPU (Linux/Intel GPU):
 
@@ -84,7 +84,7 @@ ROCm builds are available for Linux with AMD GPUs. The `#rocm` package uses pre-
 
 - **Fast builds**: Downloads ~2GB of pre-built wheels instead of compiling for hours
 - **Low memory**: No 30-60GB RAM requirement for compilation
-- **Supported architectures**: To date, only `gfx1100` (7900XTX) has been tested
+- **Supported architectures**: `gfx1100` (7900 XTX, RDNA3) and `gfx1201` (Radeon AI PRO R9700 / RX 9070, RDNA4) have been tested
 - **Bundled runtime**: ROCm 7.1 libraries included in wheels (no separate toolkit needed)
 
 ```bash
@@ -92,6 +92,60 @@ nix run github:utensils/comfyui-nix#rocm
 ```
 
 > ROCm support contributed by [@pyqlsa](https://github.com/pyqlsa) — thank you!
+
+### No `HSA_OVERRIDE_GFX_VERSION`
+
+The launcher deliberately does **not** set `HSA_OVERRIDE_GFX_VERSION`. `gfx1200` and `gfx1201` have been part of `PYTORCH_ROCM_ARCH` since torch 2.7, so the pinned `torch 2.10.0+rocm7.1` wheel already ships natively compiled kernels for RDNA4. Setting an override would silently mis-target those kernels at a different architecture.
+
+### Attention backend
+
+`xformers` is intentionally **not** installed in ROCm builds. The nixpkgs build of `xformers` ships without CUDA/HIP kernels, so `memory_efficient_attention` fails at generation time even though startup looks fine — and ComfyUI prefers `xformers` over PyTorch's own attention whenever it is importable. With it left out, ComfyUI selects the PyTorch/aotriton SDPA path and logs `Using pytorch attention` at startup. CUDA, XPU, and CPU builds still include `xformers`.
+
+### Multi-GPU
+
+ComfyUI's own `--cuda-device` flag selects which cards it uses:
+
+```bash
+nix run github:utensils/comfyui-nix#rocm -- --cuda-device 0,1
+```
+
+That flag sets `HIP_VISIBLE_DEVICES` but never `ROCR_VISIBLE_DEVICES`, so all cards remain visible at the KFD level. To mask at that lower level, set `COMFY_ROCM_VISIBLE_DEVICES`:
+
+```bash
+COMFY_ROCM_VISIBLE_DEVICES=0,1 nix run github:utensils/comfyui-nix#rocm
+```
+
+### MIOpen and Triton caches
+
+MIOpen's kernel database and Triton's kernel cache are redirected into the data directory (`<data-directory>/.cache/miopen/` via `MIOPEN_USER_DB_PATH` + `MIOPEN_CUSTOM_CACHE_DIR`, and `<data-directory>/.cache/triton/` via `TRITON_CACHE_DIR`), so they persist across runs instead of being rebuilt or written somewhere unexpected.
+
+Note that upstream ComfyUI sets `torch.backends.cudnn.enabled = False` by default on AMD architectures newer than RDNA2 — which includes `gfx1201` — because disabling it "seems to improve things a lot on AMD". The NixOS module's `rocm.enableMiopen` option is an escape hatch for keeping MIOpen on; the default matches upstream.
+
+### TunableOp
+
+PyTorch's TunableOp benchmarks several GEMM implementations at runtime and records the fastest per shape. It is off by default because the tuning passes make the first generations noticeably slower:
+
+```bash
+COMFY_ENABLE_ROCM_TUNABLEOP=1 nix run github:utensils/comfyui-nix#rocm
+```
+
+This sets `PYTORCH_TUNABLEOP_ENABLED=1` and writes results to `<data-directory>/.cache/tunableop/tunableop_results.csv`, which is reused on later runs.
+
+### NixOS module options
+
+The same knobs are available declaratively, and only take effect when `gpuSupport = "rocm"`:
+
+```nix
+services.comfyui = {
+  enable = true;
+  gpuSupport = "rocm";
+  rocm = {
+    visibleDevices = [ 0 1 ];   # -> ROCR_VISIBLE_DEVICES=0,1
+    enableMiopen = false;       # keep MIOpen on instead of upstream's default
+    enableTunableOp = false;    # enable PyTorch TunableOp GEMM tuning
+  };
+};
+```
 
 ## Intel XPU (oneAPI / SYCL) Support
 
@@ -371,7 +425,7 @@ The overlay provides these packages:
 | -------------------- | ---------------------------------------------------- |
 | `pkgs.comfy-ui`      | CPU + Apple Silicon (Metal) - use this for macOS     |
 | `pkgs.comfy-ui-cuda` | NVIDIA GPUs (Linux x86_64 only, all architectures)   |
-| `pkgs.comfy-ui-rocm` | AMD GPUs (Linux x86_64 only, `gfx1100`)              |
+| `pkgs.comfy-ui-rocm` | AMD GPUs (Linux x86_64 only, `gfx1100` / `gfx1201`)  |
 | `pkgs.comfy-ui-xpu`  | Intel GPUs (Linux x86_64 only, Arc + Core Ultra iGPU) |
 
 > **Note:** On macOS with Apple Silicon, the base `comfy-ui` package automatically uses Metal for GPU acceleration. No separate CUDA package is needed.
@@ -440,6 +494,9 @@ nix profile add github:utensils/comfyui-nix#xpu
 | `extraPythonPackages` | `null`          | Extra declarative Python dependencies             |
 | `customNodes`   | `{}`                 | Declarative custom nodes (see below)             |
 | `requiresMounts`| `[]`                 | Mount units to wait for before starting          |
+| `rocm.visibleDevices` | `[]`           | ROCm only: GPU indices for `ROCR_VISIBLE_DEVICES` |
+| `rocm.enableMiopen` | `false`          | ROCm only: keep MIOpen enabled                   |
+| `rocm.enableTunableOp` | `false`       | ROCm only: enable PyTorch TunableOp GEMM tuning  |
 
 `cudaCapabilities` maps to `nixpkgs.config.cudaCapabilities`, so setting it will
 apply to other CUDA packages in the system configuration as well.
@@ -535,7 +592,7 @@ docker run -p 8188:8188 -v "$PWD/data:/data" ghcr.io/utensils/comfyui-nix:latest
 docker run --gpus all -p 8188:8188 -v "$PWD/data:/data" ghcr.io/utensils/comfyui-nix:latest-cuda
 
 # ROCm (x86_64 only)
-# Supports `gfx1100` (and possibly others)
+# Supports `gfx1100` and `gfx1201` (and possibly others)
 docker run --gpus all -p 8188:8188 -v "$PWD/data:/data" ghcr.io/utensils/comfyui-nix:latest-rocm
 
 # Intel XPU (x86_64 only)

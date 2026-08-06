@@ -36,13 +36,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Linting and Code Quality
 
-- **Run all checks**: `nix flake check` — this is the quality gate (there are no unit tests)
+- **Run all checks**: `nix flake check` — this is the quality gate
 - **Individual checks run by `nix flake check`**:
   - `ruff-check`: Lint Python with ruff (`ruff check --no-cache src/`)
   - `pyright-check`: Type-check Python with pyright
   - `nixfmt`: Verify Nix formatting (nixfmt-rfc-style)
   - `shellcheck`: Lint shell scripts in `scripts/`
-  - `package`: Full build of the default package
+  - `pytest`: Unit tests for `src/custom_nodes/model_downloader`
+  - `package`, `package-xpu`: Full builds of the default and XPU packages
+  - `extra-python-packages*`: Evaluation checks for `withExtraPythonPackages` across backends
 - **Manual linting in dev shell** (`nix develop`):
   - `ruff check src/` — lint Python (or `ruff check src/path/to/file.py` for a single file)
   - `ruff format src/` — format Python (or `ruff format src/path/to/file.py`)
@@ -52,7 +54,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Version Management
 
-- Current ComfyUI version: v0.19.3 (pinned in `nix/versions.nix`; released 2026-04-17)
+- Current ComfyUI version: v0.30.2 (pinned in `nix/versions.nix`; released 2026-08-05)
 - To update ComfyUI: modify `version`, `rev`, and `hash` in `nix/versions.nix`
 - Vendored wheels (spandrel, frontend, docs, etc.) also pinned in `nix/versions.nix`
 - Template input files: auto-generated in `nix/template-inputs.nix`
@@ -77,7 +79,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - **checks.nix**: CI check definitions (ruff, pyright, nixfmt, shellcheck)
   - **custom-nodes.nix**: Bundled custom node package definitions
   - **patches/**: Build-time `.patch` files applied to upstream ComfyUI source (distinct from `src/patches/`, which are runtime Python patches)
-  - **modules/comfyui.nix**: NixOS service module with declarative custom nodes
+  - **modules/comfyui.nix**: NixOS service module with declarative custom nodes, extra Python packages, and ROCm tuning options
   - **lib/custom-nodes.nix**: Helper functions for custom node management
 - **scripts/**: Maintenance scripts (update-template-inputs.sh, push-to-cachix.sh, download-pulid-models.sh)
 
@@ -123,6 +125,10 @@ The launcher does significant work beyond just starting ComfyUI:
 - `LD_LIBRARY_PATH` (Linux) / `DYLD_LIBRARY_PATH` (macOS) — set automatically for system libraries
 - `SYCL_CACHE_PERSISTENT`, `SYCL_CACHE_DIR` — set on XPU builds to cache JIT kernels under `<data-dir>/.cache/libsycl_cache`
 - `COMFY_ENABLE_XPU_FP64_EMULATION` — opt-in env var (user-provided); when `=1`, launcher sets `OverrideDefaultFP64Settings=1` + `IGC_EnableDPEmulation=1` for iGPUs without native FP64
+- `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR` — set on ROCm builds to keep MIOpen's kernel database under `<data-dir>/.cache/miopen`
+- `TRITON_CACHE_DIR` — set on ROCm builds to cache Triton kernels under `<data-dir>/.cache/triton`
+- `COMFY_ENABLE_ROCM_TUNABLEOP` — opt-in env var (user-provided); when `=1`, launcher sets `PYTORCH_TUNABLEOP_ENABLED=1` and `PYTORCH_TUNABLEOP_FILENAME=<data-dir>/.cache/tunableop/tunableop_results.csv`
+- `COMFY_ROCM_VISIBLE_DEVICES` — opt-in env var (user-provided); a device list that the launcher passes through as `ROCR_VISIBLE_DEVICES` for KFD-level GPU masking
 
 **Model Downloader** (`src/custom_nodes/model_downloader/`):
 Non-blocking async download system using aiohttp with WebSocket progress updates.
@@ -148,14 +154,14 @@ custom_nodes/  - Custom node installations (bundled nodes auto-linked here)
 temp/          - Temporary files
 fonts/         - Bundled fonts for nodes requiring system fonts
 .venv/         - PEP 405 venv for ComfyUI-Manager package installs
-.cache/        - Redirected caches (torch hub, HuggingFace, facexlib)
+.cache/        - Redirected caches (torch hub, HuggingFace, facexlib; on ROCm also miopen, triton, tunableop)
 ```
 
 ### Platform-Specific Notes
 
 - macOS: PyTorch pinned to 2.5.1 to work around MPS bugs on macOS 26 (Tahoe); browser opens via `/usr/bin/open`
-- CUDA: Pre-built wheels from pytorch.org with CUDA 12.8 runtime bundled (no separate toolkit needed); supports Pascal through Blackwell
-- ROCm: Pre-built wheels from pytorch.org with ROCm 7.1 runtime bundled; tested on gfx1100 (7900 XTX); `/run/opengl-driver/lib` provides AMD drivers on NixOS
+- CUDA: Pre-built wheels from pytorch.org with CUDA 12.8 runtime bundled (no separate toolkit needed); supports Pascal through Blackwell. **Known issue:** the CUDA closure still includes the kernel-less nixpkgs `xformers` that was excluded from ROCm — its `_C.so` registers no `memory_efficient_attention` operator, yet `XFORMERS_IS_AVAILABLE = xformers._has_cpp_library` evaluates `True`, so ComfyUI selects it and throws `NotImplementedError` at the first attention call. Confirmed by code path, not executed on NVIDIA hardware; left unfixed deliberately. Fix is `!useCuda` alongside `!useRocm` in `nix/packages.nix` — validate on a real NVIDIA GPU before applying. Workaround today: run with `--use-pytorch-cross-attention`
+- ROCm: Pre-built wheels from pytorch.org with ROCm 7.1 runtime bundled; verified on gfx1100 (7900 XTX) and gfx1201 (RDNA4 — Radeon AI PRO R9700, RX 9070); `/run/opengl-driver/lib` provides AMD drivers on NixOS. We deliberately do **not** set `HSA_OVERRIDE_GFX_VERSION`: gfx1200/gfx1201 have been in `PYTORCH_ROCM_ARCH` since torch 2.7, so the pinned `torch 2.10.0+rocm7.1` wheel already ships natively compiled kernels and an override would silently mis-target them. Multi-GPU masking: ComfyUI's `--cuda-device 0,1` sets `HIP_VISIBLE_DEVICES` but never `ROCR_VISIBLE_DEVICES` — use `COMFY_ROCM_VISIBLE_DEVICES` (or `services.comfyui.rocm.visibleDevices`) for KFD-level masking. **Do not re-add `xformers` to the ROCm closure** (gated on `useRocm` in `nix/packages.nix`): nixpkgs builds it without CUDA/HIP kernels, and ComfyUI ranks `xformers_enabled()` above `pytorch_attention_enabled()`, so its presence silently replaces the working PyTorch/aotriton SDPA path with one that raises `NotImplementedError` at the first generation
 - Intel XPU: Pre-built wheels from pytorch.org (oneAPI / SYCL, no IPEX); supports Arc A/B series + Core Ultra iGPUs (Meteor Lake+); untested on maintainer hardware — treat external user reports as authoritative; `/run/opengl-driver/lib` preferred, Nix-bundled `level-zero`/`intel-compute-runtime` as non-NixOS fallback
 - Linux CPU: Uses nixpkgs PyTorch; browser opens via `xdg-open`
 - Cross-platform Docker builds work from any system via `nix run .#buildDockerLinux` etc.

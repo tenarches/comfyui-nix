@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- ROCm builds now redirect the MIOpen kernel database and the Triton kernel
+  cache into the data directory via `MIOPEN_USER_DB_PATH`,
+  `MIOPEN_CUSTOM_CACHE_DIR` (`<data-dir>/.cache/miopen`) and
+  `TRITON_CACHE_DIR` (`<data-dir>/.cache/triton`), so they persist across runs
+  instead of scattering into `$HOME`
+- Added the opt-in `COMFY_ENABLE_ROCM_TUNABLEOP=1` env var, which sets
+  `PYTORCH_TUNABLEOP_ENABLED=1` and writes tuning results to
+  `<data-dir>/.cache/tunableop/tunableop_results.csv`
+- Added the opt-in `COMFY_ROCM_VISIBLE_DEVICES` env var, which sets
+  `ROCR_VISIBLE_DEVICES`. ComfyUI's own `--cuda-device` flag only sets
+  `HIP_VISIBLE_DEVICES`, so this covers KFD-level masking on multi-GPU hosts
+- Added `rocminfo` to the ROCm launcher's runtime inputs
+- Added `services.comfyui.rocm.visibleDevices`, `services.comfyui.rocm.enableMiopen`,
+  and `services.comfyui.rocm.enableTunableOp` to the NixOS module, all only
+  effective when `gpuSupport = "rocm"`. `enableMiopen` defaults to `false` to
+  match upstream ComfyUI, which disables cuDNN/MIOpen on AMD architectures
+  newer than RDNA2 (including `gfx1201`)
+
+### Fixed
+- `xformers` is no longer installed in ROCm builds. nixpkgs' `xformers` 0.0.30
+  is built without CUDA/HIP kernels, so `memory_efficient_attention` raised
+  `NotImplementedError: No operator found for memory_efficient_attention_forward
+  ... 'ckF' is not supported because: operator wasn't built`. ComfyUI ranks
+  `xformers_enabled()` above `pytorch_attention_enabled()`, so it picked the
+  broken backend: startup looked healthy and logged `Using xformers attention`,
+  and the failure only surfaced at the first generation. ROCm now logs
+  `Using pytorch attention` and uses the PyTorch/aotriton SDPA path, verified on
+  `gfx1201`. CUDA, XPU, and CPU builds are unaffected and still get `xformers`.
+  This was a pre-existing bug, not a regression from any version sync
+
+### Changed
+- Documented `gfx1201` (RDNA4 — Radeon AI PRO R9700, RX 9070) as verified
+  alongside `gfx1100`. `HSA_OVERRIDE_GFX_VERSION` is deliberately left unset:
+  `gfx1200`/`gfx1201` have been in `PYTORCH_ROCM_ARCH` since torch 2.7, so the
+  pinned `torch 2.10.0+rocm7.1` wheel already ships natively compiled kernels
+  and an override would silently mis-target them
+
+### Known Issues
+- The Triton INT8 backend is not usable on ROCm yet. ComfyUI v0.30.0 added
+  `--enable-triton-backend` / `--disable-triton-backend`, and its comfy-kitchen
+  INT8 path does gate `gfx12*` as supported, but that path requires Triton
+  >= 3.7 while `pytorch-triton-rocm` on download.pytorch.org currently tops out
+  at 3.5.1 — and upstream has commented out the ROCm auto-enable
+- CUDA builds carry the same kernel-less `xformers` problem that was fixed for
+  ROCm, and are deliberately left unchanged. The nixpkgs `xformers` 0.0.30 in
+  the CUDA closure is the same store path used everywhere else: a 542 KB
+  `_C.so` linked only against `libtorch_cpu`, registering just sparse/GEMM
+  helpers (`matmul_with_mask`, `sddmm_sputnik`, `spmm_sputnik`, …) and **no**
+  `memory_efficient_attention` operator.
+
+  ComfyUI's availability check does not catch this. `comfy/model_management.py`
+  sets `XFORMERS_IS_AVAILABLE = xformers._has_cpp_library`, which asks only
+  whether a C++ extension loaded — not whether attention kernels are
+  registered. For this build `_has_cpp_library` is `True` and the
+  `memory_efficient_attention` Python API is present, so every gate passes and
+  the `NotImplementedError` is deferred to the first attention call. Only the
+  explicit `--disable-xformers` and `--use-pytorch-cross-attention` flags clear
+  the availability bit; nothing functional does, and `is_nvidia()` never
+  touches it. Since `xformers_enabled()` outranks `pytorch_attention_enabled()`
+  in `comfy/ldm/modules/attention.py`, CUDA selects the broken backend exactly
+  as ROCm did.
+
+  This is confirmed by code path and by the ROCm reproduction on `gfx1201`, but
+  has NOT been executed on NVIDIA hardware — none was available — so the CUDA
+  closure is left untouched rather than changed against an unverifiable
+  assumption. The fix mirrors the ROCm one (add `!useCuda` alongside `!useRocm`
+  in `nix/packages.nix`) and should be validated by someone with an NVIDIA GPU.
+
+  Note this is Nix-specific: upstream ComfyUI users install xformers from PyPI,
+  where the wheels do ship attention kernels, which is why the bug is not
+  widely reported.
+
 ## [0.30.2] - 2026-08-05
 
 ### Fixed
@@ -60,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fallback to cudnn attention on Linux when flash attention fails
 - Security hardening: dataset folder isolation, SVG preview fix, stricter path containment checks
 - Save video node CRF option, mp4 metadata written at start of file, CSV output for the save text node
+
 
 ## [0.28.2] - 2026-07-19
 
